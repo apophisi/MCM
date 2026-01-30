@@ -31,28 +31,28 @@ def simulate_rc(
     Tout_fn: Callable[[int], float],
     Qsolar_fn: Callable[[int], float],
     Qhuman_fn: Callable[[int], float],
-    hvac_mode: str = "thermostat_band",  # improved default
+    mode_per_step: np.ndarray,          # len = n_steps, values in {"cool","heat","off"}
     T0_in: float = 23.0,
     T0_w: float = 23.0,
 ) -> Dict[str, np.ndarray]:
     """
-    Improved thermostat:
-      hvac_mode:
-        - "thermostat_band": keep Tin within [T_heat, T_cool] each step exactly by solving q_hvac
-        - "off": HVAC=0 (free float)
+    Daily HVAC policy:
+      - mode="cool": cooling only, fixed setpoint T_cool (26C)
+      - mode="heat": heating only, fixed setpoint T_heat (20C)
+      - mode="off": HVAC off
     """
     R_out = params.R_surf_out + 0.5 * params.R_w
-    R_in = 0.5 * params.R_w + params.R_surf_in
+    R_in  = 0.5 * params.R_w + params.R_surf_in
 
     Tin = np.zeros(n_steps)
-    Tw = np.zeros(n_steps)
+    Tw  = np.zeros(n_steps)
     Tout = np.zeros(n_steps)
     Qsolar = np.zeros(n_steps)
     Qhuman = np.zeros(n_steps)
-    Qhvac = np.zeros(n_steps)
+    Qhvac  = np.zeros(n_steps)
 
     Tin[0] = T0_in
-    Tw[0] = T0_w
+    Tw[0]  = T0_w
 
     for k in range(n_steps - 1):
         tout = float(Tout_fn(k))
@@ -63,73 +63,62 @@ def simulate_rc(
         Qsolar[k] = qsol
         Qhuman[k] = qhum
 
-        # Wall node derivative (depends on Tin, Tw, Tout)
+        # Wall update (Euler)
         dTw_dt = ((tout - Tw[k]) / R_out + (Tin[k] - Tw[k]) / R_in) / params.C_w
         Tw_next = Tw[k] + dt_s * dTw_dt
 
-        # Passive power into indoor air node (WITHOUT HVAC)
+        # Passive power into indoor node (no HVAC)
         passive_W = (Tw[k] - Tin[k]) / R_in + (tout - Tin[k]) / params.R_glass + qsol + qhum
 
-        if hvac_mode == "off":
+        # Free-float Tin
+        Tin_free = Tin[k] + dt_s * (passive_W / params.C_a)
+
+        mode = mode_per_step[k]
+        q_hvac = 0.0
+        Tin_next = Tin_free
+
+        if mode == "off":
             q_hvac = 0.0
-            dTin_dt = passive_W / params.C_a
-            Tin_next = Tin[k] + dt_s * dTin_dt
+            Tin_next = Tin_free
 
-        elif hvac_mode == "thermostat_band":
-            # Free-float next temperature
-            Tin_free = Tin[k] + dt_s * (passive_W / params.C_a)
-
-            # If inside comfort band: no HVAC
-            if params.T_heat <= Tin_free <= params.T_cool:
-                q_hvac = 0.0
-                Tin_next = Tin_free
-            else:
-                # Decide target: clamp to nearest boundary
-                if Tin_free > params.T_cool:
-                    T_target = params.T_cool  # cooling
-                else:
-                    T_target = params.T_heat  # heating
-
-                # Solve for q_hvac such that Tin_next = T_target exactly (Euler-average over step)
-                # Tin_next = Tin + dt*(passive_W + q_hvac)/Ca = T_target
-                q_hvac = params.C_a * (T_target - Tin[k]) / dt_s - passive_W  # W
-                Tin_next = T_target
-
-                # Apply HVAC power limits if provided
-                # Convention: q_hvac > 0 heating, q_hvac < 0 cooling
-                if q_hvac < 0 and params.hvac_max_cool_W is not None:
+        elif mode == "cool":
+            # cooling only, fixed 26C
+            if Tin_free > params.T_cool:
+                T_target = params.T_cool
+                q_hvac = params.C_a * (T_target - Tin[k]) / dt_s - passive_W  # negative
+                # limit
+                if params.hvac_max_cool_W is not None:
                     q_hvac = max(q_hvac, -params.hvac_max_cool_W)
-                    # with limited power, recompute Tin_next
                     Tin_next = Tin[k] + dt_s * (passive_W + q_hvac) / params.C_a
+                else:
+                    Tin_next = T_target
 
-                if q_hvac > 0 and params.hvac_max_heat_W is not None:
+        elif mode == "heat":
+            # heating only, fixed 20C
+            if Tin_free < params.T_heat:
+                T_target = params.T_heat
+                q_hvac = params.C_a * (T_target - Tin[k]) / dt_s - passive_W  # positive
+                # limit
+                if params.hvac_max_heat_W is not None:
                     q_hvac = min(q_hvac, params.hvac_max_heat_W)
                     Tin_next = Tin[k] + dt_s * (passive_W + q_hvac) / params.C_a
+                else:
+                    Tin_next = T_target
 
         else:
-            raise ValueError(f"Unknown hvac_mode: {hvac_mode}")
+            raise ValueError(f"Unknown daily mode: {mode}")
 
         Qhvac[k] = q_hvac
-        Tin[k + 1] = Tin_next
-        Tw[k + 1] = Tw_next
+        Tin[k+1] = Tin_next
+        Tw[k+1]  = Tw_next
 
-    # last samples
-    Tout[-1] = float(Tout_fn(n_steps - 1))
+    Tout[-1]   = float(Tout_fn(n_steps - 1))
     Qsolar[-1] = float(Qsolar_fn(n_steps - 1))
     Qhuman[-1] = float(Qhuman_fn(n_steps - 1))
-    Qhvac[-1] = Qhvac[-2]  # hold last for integration convenience
+    Qhvac[-1]  = Qhvac[-2]
 
-    return {
-        "Tin": Tin,
-        "Tw": Tw,
-        "Tout": Tout,
-        "Qsolar": Qsolar,
-        "Qhuman": Qhuman,
-        "Qhvac": Qhvac,
-        "R_out": np.array([R_out]),
-        "R_in": np.array([R_in]),
-        "dt_s": np.array([dt_s]),
-    }
+    return {"Tin": Tin, "Tw": Tw, "Tout": Tout, "Qsolar": Qsolar, "Qhuman": Qhuman, "Qhvac": Qhvac,
+            "R_out": np.array([R_out]), "R_in": np.array([R_in]), "dt_s": np.array([dt_s])}
 
 
 def integrate_energy_wh_trapz(power_W: np.ndarray, dt_s: float) -> float:
@@ -151,7 +140,7 @@ if __name__ == "__main__":
         T_cool=26.0,
     )
 
-    dt = 600.0
+    dt = 3600.0
     n = int(24 * 3600 / dt)
 
     def Tout_fn(k: int) -> float:

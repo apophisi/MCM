@@ -63,6 +63,35 @@ def compute_solar_power_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims, s_di
         )
     return power
 
+def build_daily_hvac_mode(
+    Tout_series: np.ndarray,
+    steps_per_day: int,
+    cool_on_above: float = 24.0,  # 日均外温 >= 24 => 当天制冷
+    heat_on_below: float = 18.0,  # 日均外温 <= 18 => 当天制热
+) -> np.ndarray:
+    """
+    Returns mode_per_step: array of {"cool","heat","off"} for each step.
+    """
+    n = len(Tout_series)
+    n_days = int(np.ceil(n / steps_per_day))
+    mode_per_step = np.empty(n, dtype=object)
+
+    for d in range(n_days):
+        s = d * steps_per_day
+        e = min((d + 1) * steps_per_day, n)
+        mean_tout = float(np.mean(Tout_series[s:e]))
+
+        if mean_tout >= cool_on_above:
+            mode = "cool"
+        elif mean_tout <= heat_on_below:
+            mode = "heat"
+        else:
+            mode = "off"
+
+        mode_per_step[s:e] = mode
+
+    return mode_per_step
+
 
 def run_year(
     csv_path: str,
@@ -79,7 +108,14 @@ def run_year(
 
     dt_s = 3600.0
     n_steps = len(dt_list)
-
+    steps_per_day = 24
+    
+    mode_per_step = build_daily_hvac_mode(
+        Tout_series=tout_arr,
+        steps_per_day=steps_per_day,
+        cool_on_above=24.0,
+        heat_on_below=18.0
+    )
     # --- RC params (you will tune these later) ---
     p = RCParams(
         R_surf_out=0.003,
@@ -102,7 +138,7 @@ def run_year(
         hr = dt_list[k].hour
         return 1000.0 if 8 <= hr <= 18 else 0.0
 
-    out = simulate_rc(p, dt_s, n_steps, Tout_fn, Qsolar_fn, Qhuman_fn, hvac_mode="thermostat_band")
+    out = simulate_rc(p, dt_s, len(tout_arr), Tout_fn, Qsolar_fn, Qhuman_fn, mode_per_step, T0_in=23.0, T0_w=23.0)
 
     q = out["Qhvac"]
     heat_W = np.clip(q, 0.0, None)
