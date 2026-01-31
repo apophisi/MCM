@@ -31,15 +31,27 @@ def simulate_rc(
     Tout_fn: Callable[[int], float],
     Qsolar_fn: Callable[[int], float],
     Qhuman_fn: Callable[[int], float],
-    hvac_mode: str = "thermostat_band",  # improved default
+    hvac_mode: str = "thermostat_band",
     T0_in: float = 23.0,
     T0_w: float = 23.0,
+    occupied_fn: Callable[[int], int] | None = None,   # NEW
+    setback_heat: float | None = None,                 # NEW (e.g. 12.0)
+    setback_cool: float | None = None,                 # NEW (e.g. 30.0)
+    hysteresis_C: float = 0.5,                          # NEW (so you can tune)
 ) -> Dict[str, np.ndarray]:
     """
-    Improved thermostat:
-      hvac_mode:
-        - "thermostat_band": keep Tin within [T_heat, T_cool] each step exactly by solving q_hvac
-        - "off": HVAC=0 (free float)
+    hvac_mode:
+      - "thermostat_band": thermostat with hysteresis to avoid short cycling
+      - "off": HVAC=0 (free float)
+
+    hysteresis_C:
+      A half-band around setpoints.
+      Example for cooling (T_cool=26, H=0.5):
+        OFF -> COOL when Tin_free > 26.5
+        COOL -> OFF when Tin_free < 25.5
+      Heating (T_heat=20, H=0.5):
+        OFF -> HEAT when Tin_free < 19.5
+        HEAT -> OFF when Tin_free > 20.5
     """
     R_out = params.R_surf_out + 0.5 * params.R_w
     R_in = 0.5 * params.R_w + params.R_surf_in
@@ -54,6 +66,13 @@ def simulate_rc(
     Tin[0] = T0_in
     Tw[0] = T0_w
 
+    # hysteresis state:
+    #   -1 = cooling ON
+    #    0 = HVAC OFF
+    #   +1 = heating ON
+    hvac_state = 0
+    H = float(hysteresis_C)
+
     for k in range(n_steps - 1):
         tout = float(Tout_fn(k))
         qsol = float(Qsolar_fn(k))
@@ -63,7 +82,7 @@ def simulate_rc(
         Qsolar[k] = qsol
         Qhuman[k] = qhum
 
-        # Wall node derivative (depends on Tin, Tw, Tout)
+        # Wall node derivative (Euler)
         dTw_dt = ((tout - Tw[k]) / R_out + (Tin[k] - Tw[k]) / R_in) / params.C_w
         Tw_next = Tw[k] + dt_s * dTw_dt
 
@@ -72,39 +91,87 @@ def simulate_rc(
 
         if hvac_mode == "off":
             q_hvac = 0.0
-            dTin_dt = passive_W / params.C_a
-            Tin_next = Tin[k] + dt_s * dTin_dt
+            Tin_next = Tin[k] + dt_s * (passive_W / params.C_a)
 
         elif hvac_mode == "thermostat_band":
-            # Free-float next temperature
+            # Free-float next temperature if HVAC were OFF this step
             Tin_free = Tin[k] + dt_s * (passive_W / params.C_a)
 
-            # If inside comfort band: no HVAC
-            if params.T_heat <= Tin_free <= params.T_cool:
-                q_hvac = 0.0
-                Tin_next = Tin_free
-            else:
-                # Decide target: clamp to nearest boundary
-                if Tin_free > params.T_cool:
-                    T_target = params.T_cool  # cooling
+            # -------- Occupancy gating (NEW) --------
+            occ = 1
+            if occupied_fn is not None:
+                occ = int(occupied_fn(k))
+
+            # If unoccupied: HVAC is OFF (or optional setback)
+            if occ == 0:
+                # Optional setback protection band
+                if (setback_heat is None) and (setback_cool is None):
+                    # fully OFF
+                    hvac_state = 0
+                    q_hvac = 0.0
+                    Tin_next = Tin_free
                 else:
-                    T_target = params.T_heat  # heating
+                    # Use setback band, defaulting to very wide if one side not provided
+                    T_low  = float(setback_heat) if setback_heat is not None else -1e9
+                    T_high = float(setback_cool) if setback_cool is not None else +1e9
 
-                # Solve for q_hvac such that Tin_next = T_target exactly (Euler-average over step)
-                # Tin_next = Tin + dt*(passive_W + q_hvac)/Ca = T_target
-                q_hvac = params.C_a * (T_target - Tin[k]) / dt_s - passive_W  # W
-                Tin_next = T_target
+                    # Update state based on setback thresholds (still with hysteresis)
+                    if hvac_state == 0:
+                        if Tin_free > T_high + H:
+                            hvac_state = -1
+                        elif Tin_free < T_low - H:
+                            hvac_state = +1
+                    elif hvac_state == -1 and Tin_free < T_high - H:
+                        hvac_state = 0
+                    elif hvac_state == +1 and Tin_free > T_low + H:
+                        hvac_state = 0
 
-                # Apply HVAC power limits if provided
-                # Convention: q_hvac > 0 heating, q_hvac < 0 cooling
-                if q_hvac < 0 and params.hvac_max_cool_W is not None:
-                    q_hvac = max(q_hvac, -params.hvac_max_cool_W)
-                    # with limited power, recompute Tin_next
-                    Tin_next = Tin[k] + dt_s * (passive_W + q_hvac) / params.C_a
+                    # Apply according to state (target setback boundary)
+                    if hvac_state == 0:
+                        q_hvac = 0.0
+                        Tin_next = Tin_free
+                    elif hvac_state == -1:
+                        T_target = T_high
+                        q_hvac = params.C_a * (T_target - Tin[k]) / dt_s - passive_W
+                        Tin_next = T_target
+                    else:  # +1
+                        T_target = T_low
+                        q_hvac = params.C_a * (T_target - Tin[k]) / dt_s - passive_W
+                        Tin_next = T_target
 
-                if q_hvac > 0 and params.hvac_max_heat_W is not None:
-                    q_hvac = min(q_hvac, params.hvac_max_heat_W)
-                    Tin_next = Tin[k] + dt_s * (passive_W + q_hvac) / params.C_a
+            else:
+                # -------- Occupied: normal comfort control (NEW) --------
+                # Update state with hysteresis using COMFORT thresholds
+                if hvac_state == 0:
+                    if Tin_free > params.T_cool + H:
+                        hvac_state = -1
+                    elif Tin_free < params.T_heat - H:
+                        hvac_state = +1
+                elif hvac_state == -1 and Tin_free < params.T_cool - H:
+                    hvac_state = 0
+                elif hvac_state == +1 and Tin_free > params.T_heat + H:
+                    hvac_state = 0
+
+                # Apply control according to state (comfort targets)
+                if hvac_state == 0:
+                    q_hvac = 0.0
+                    Tin_next = Tin_free
+                elif hvac_state == -1:
+                    T_target = params.T_cool
+                    q_hvac = params.C_a * (T_target - Tin[k]) / dt_s - passive_W
+                    Tin_next = T_target
+                else:  # +1
+                    T_target = params.T_heat
+                    q_hvac = params.C_a * (T_target - Tin[k]) / dt_s - passive_W
+                    Tin_next = T_target
+
+            # Optional power limits (keep your original caps behavior)
+            if q_hvac < 0 and params.hvac_max_cool_W is not None:
+                q_hvac = max(q_hvac, -params.hvac_max_cool_W)
+                Tin_next = Tin[k] + dt_s * (passive_W + q_hvac) / params.C_a
+            if q_hvac > 0 and params.hvac_max_heat_W is not None:
+                q_hvac = min(q_hvac, params.hvac_max_heat_W)
+                Tin_next = Tin[k] + dt_s * (passive_W + q_hvac) / params.C_a
 
         else:
             raise ValueError(f"Unknown hvac_mode: {hvac_mode}")
@@ -117,7 +184,7 @@ def simulate_rc(
     Tout[-1] = float(Tout_fn(n_steps - 1))
     Qsolar[-1] = float(Qsolar_fn(n_steps - 1))
     Qhuman[-1] = float(Qhuman_fn(n_steps - 1))
-    Qhvac[-1] = Qhvac[-2]  # hold last for integration convenience
+    Qhvac[-1] = Qhvac[-2]
 
     return {
         "Tin": Tin,
@@ -130,6 +197,36 @@ def simulate_rc(
         "R_in": np.array([R_in]),
         "dt_s": np.array([dt_s]),
     }
+
+def hvac_electric_power(
+    Qhvac_W: float,
+    Tin_C: float,
+    Tout_C: float,
+    eta: float = 0.4,
+    C_K: float = 5.0,
+    COP_min: float = 0.5,
+) -> float:
+    """
+    Convert HVAC thermal power (Qhvac) to electric power W using an effective COP.
+
+    Convention:
+      Qhvac > 0 : heating (adds heat to indoor air)
+      Qhvac < 0 : cooling (removes heat from indoor air)
+
+    IMPORTANT:
+      If Qhvac == 0, then W == 0.
+    """
+    if Qhvac_W == 0.0:
+        return 0.0
+
+    TinK = Tin_C + 273.15
+    ToutK = Tout_C + 273.15
+    dT = abs(ToutK - TinK)
+
+    COP = eta * TinK / (dT + C_K)
+    COP = max(COP, COP_min)  # numerical safety
+
+    return abs(Qhvac_W) / COP
 
 
 def integrate_energy_wh_trapz(power_W: np.ndarray, dt_s: float) -> float:

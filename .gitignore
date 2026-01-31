@@ -8,3 +8,5 @@ wheels/
 
 # Virtual environments
 .venv
+design_top10.csv
+design_scan_results.csv
