@@ -2,6 +2,7 @@
 import numpy as np
 import pandas as pd
 from datetime import datetime
+import time
 
 import shadow_calculator as sc
 from shadow_calculator import calculate_shadow_area, calculate_solar_power
@@ -54,7 +55,7 @@ def build_weather_arrays(df: pd.DataFrame):
     series = series.drop_duplicates(subset=["dt"]).sort_values("dt").reset_index(drop=True)
 
     return (
-        np.array(series["dt"].dt.to_pydatetime()).tolist(),     # list[datetime]
+        series["dt"].tolist(),     # list[datetime]
         series["Tout"].to_numpy(dtype=float),
         series["DNI"].to_numpy(dtype=float),
         series["DHI"].to_numpy(dtype=float),
@@ -352,7 +353,7 @@ def evaluate_design(
         Qsolar_hourly,
         dt_list,
         school_hours=school_hours,
-        solar_power_threshold_W=120.0,  # ~300-400 lux threshold
+        solar_power_threshold_W=150.0,  # ~300-400 lux threshold
     )
 
     return {
@@ -371,16 +372,16 @@ def evaluate_design(
 
 
 def grid_search(df_weather, lat, lon, dt_s: float = 3600.0):
-    window_dims = {"a": 2.0, "b": 2.0}
+    window_dims = {"a": 2.5, "b": 1.6}
 
     # Use consistent RC params with run_year
     rc_params = RCParams(
-        R_surf_out=0.003,
-        R_surf_in=0.004,
-        R_w=0.020,
-        R_glass=0.010,
+        R_surf_out=0.0007,
+        R_surf_in=0.0022,
+        R_w=0.042,
+        R_glass=0.089,
         C_w=2.0e7,
-        C_a=2.0e6,
+        C_a=2.0e5,
         T_heat=20.0,
         T_cool=26.0,
         hvac_max_cool_W=None,
@@ -389,14 +390,21 @@ def grid_search(df_weather, lat, lon, dt_s: float = 3600.0):
 
     results = []
 
-    h1_list = [0.0, 0.2, 0.4, 0.6, 0.8]
-    h2_list = [0.0, 0.2, 0.4, 0.6]
-    h_list  = [0.0, 0.5, 1.0, 1.5]
+    h1_list = np.linspace(0.6, 1.0, 9)    # step ≈ 0.05 m
+    h2_list = np.linspace(0.2, 0.6, 9)
+    h_list  = np.linspace(0.6, 1.2, 7)
+
+    total = len(h1_list) * len(h2_list) * len(h_list)
+    idx = 0
+    t0 = time.time()
 
     for h1 in h1_list:
         for h2 in h2_list:
             for h in h_list:
-                shade_dims = {"h1": h1, "h2": h2, "h": h}
+                idx += 1
+                shade_dims = {"h1": float(h1), "h2": float(h2), "h": float(h)}
+
+                print(f"[{idx}/{total}] start design h1={h1:.2f}, h2={h2:.2f}, h={h:.2f}", flush=True)
                 metrics = evaluate_design(
                     df_weather=df_weather,
                     lat=lat, lon=lon,
@@ -408,6 +416,14 @@ def grid_search(df_weather, lat, lon, dt_s: float = 3600.0):
                     school_hours=(8, 18),
                     hvac_mode="thermostat_band",
                 )
+
+                print(
+                    f"[{idx}/{total}] done  Total_kWh={metrics['Total_kWh_th']:.2f}  "
+                    f"Heat={metrics['Heating_kWh_th']:.2f}  Cool={metrics['Cooling_kWh_th']:.2f}  "
+                    f"Light_ratio={metrics['Lighting_ratio']:.3f}",
+                    flush=True
+                )
+
                 results.append(metrics)
 
     res_df = pd.DataFrame(results)
@@ -435,7 +451,7 @@ if __name__ == "__main__":
     df = read_power_csv(csv_path)
 
     lat = 25.78
-    lon = -80.19 
+    lon = -80.19
 
     w_dims = {"a": 2.0, "b": 2.0}
     s_dims = {"h1": 0.5, "h2": 0.5, "h": 1.0}
