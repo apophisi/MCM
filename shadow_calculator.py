@@ -176,6 +176,19 @@ def calculate_view_factor_sky(window_dims, shade_dims):
     
     return f_sky
 
+def calculate_solar_power_walls(dt, longitude, std_meridian, latitude_deg, window_dims, shade_dims, I_direct_normal, I_diffuse_horizontal):
+    walls_total_area = 20
+    alpha = 0.4
+    
+    delta, omega = solar_vector.calculate_solar_parameters(dt, longitude, std_meridian)
+    latitude_rad = np.radians(latitude_deg)
+    vec = solar_vector.get_solar_unit_vector(latitude_rad, delta, omega)
+    cos_theta = vec[0] # nx component
+    if cos_theta < 0: cos_theta = 0 
+    P_direct = I_direct_normal * cos_theta * walls_total_area * alpha
+    P_diffuse = I_diffuse_horizontal * walls_total_area * alpha
+    return P_direct + P_diffuse
+
 def calculate_solar_power(dt, longitude, std_meridian, latitude_deg, window_dims, shade_dims, I_direct_normal, I_diffuse_horizontal):
     """
     Calculates total solar power transmitted through the window.

@@ -45,6 +45,7 @@ def simulate_rc(
     Tout_fn: Callable[[int], float],
     Qsolar_fn: Callable[[int], float],
     Qhuman_fn: Callable[[int], float],
+    Qwalls_fn: Callable[[int], float],  # NEW
     hvac_mode: str = "thermostat_band",
     T0_in: float = 23.0,
     T0_w: float = 23.0,
@@ -67,7 +68,9 @@ def simulate_rc(
         OFF -> HEAT when Tin_free < 19.5
         HEAT -> OFF when Tin_free > 20.5
     """
-    R_out = params.R_surf_out + 0.5 * params.R_w
+    R_out_1 = params.R_surf_out
+    R_out_2 = 0.5 * params.R_w
+    R_out = R_out_1 + R_out_2
     R_in = 0.5 * params.R_w + params.R_surf_in
 
     Tin = np.zeros(n_steps)
@@ -75,6 +78,7 @@ def simulate_rc(
     Tout = np.zeros(n_steps)
     Qsolar = np.zeros(n_steps)
     Qhuman = np.zeros(n_steps)
+    Qwalls = np.zeros(n_steps)
     Qhvac = np.zeros(n_steps)
     Whvac = np.zeros(n_steps)
 
@@ -92,13 +96,15 @@ def simulate_rc(
         tout = float(Tout_fn(k))
         qsol = float(Qsolar_fn(k))
         qhum = float(Qhuman_fn(k))
+        qwalls = float(Qwalls_fn(k))  # NEW
 
         Tout[k] = tout
         Qsolar[k] = qsol
         Qhuman[k] = qhum
+        Qwalls[k] = qwalls  # NEW
 
         # Wall node derivative (Euler)
-        dTw_dt = ((tout - Tw[k]) / R_out + (Tin[k] - Tw[k]) / R_in) / params.C_w
+        dTw_dt = ((tout - Tw[k] - qwalls * R_out_2) / (R_out_1 + R_out_2) + qwalls + (Tin[k] - Tw[k]) / R_in) / params.C_w
         Tw_next = Tw[k] + dt_s * dTw_dt
 
         # Passive power into indoor air node (WITHOUT HVAC)
@@ -218,6 +224,7 @@ def simulate_rc(
         "Tout": Tout,
         "Qsolar": Qsolar,
         "Qhuman": Qhuman,
+        "Qwalls": Qwalls,
         "Qhvac": Qhvac,
         "Whvac": Whvac,
         "R_out": np.array([R_out]),

@@ -79,6 +79,19 @@ def compute_solar_power_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims, s_di
         )
     return power
 
+def compute_solar_power_walls_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims, s_dims):
+    """
+    Compute hourly transmitted solar power (W) through window for each dt.
+    Note: POWER files are LST. We set std_lon = lon to avoid double correction.
+    """
+    std_lon = lon
+    power = np.zeros(len(dt_list), dtype=float)
+
+    for k, dt in enumerate(dt_list):
+        power[k] = sc.calculate_solar_power_walls(
+            dt, lon, std_lon, lat, w_dims, s_dims, float(dni_arr[k]), float(dhi_arr[k])
+        )
+    return power
 
 # -----------------------------
 # 3) Interpolate hourly arrays to dt_s step arrays
@@ -175,6 +188,7 @@ def run_year(
 
     # solar transmitted power (W); optional SHGC scale
     Qsolar_hourly = compute_solar_power_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, w_dims, s_dims) * float(shgc)
+    Qwalls_hourly = compute_solar_power_walls_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, None, None)
 
     # internal gains (W) hourly
     hours = np.array([dt.hour for dt in dt_list], dtype=int)
@@ -196,6 +210,7 @@ def run_year(
     Tout_step   = interp_hourly_to_steps(Tout_hourly, dt_s)
     Qsolar_step = interp_hourly_to_steps(Qsolar_hourly, dt_s)
     Qhuman_step = interp_hourly_to_steps(Qhuman_hourly, dt_s)
+    Qwalls_step = interp_hourly_to_steps(Qwalls_hourly, dt_s)
 
     n_steps = len(Tout_step)
     print("simulated_days =", n_steps * dt_s / 3600.0 / 24.0)
@@ -203,6 +218,7 @@ def run_year(
     def Tout_fn(k): return float(Tout_step[k])
     def Qsolar_fn(k): return float(Qsolar_step[k])
     def Qhuman_fn(k): return float(Qhuman_step[k])
+    def Qwalls_fn(k): return float(Qwalls_step[k])
 
     # Build an "occupied" function on step grid
     # Assume dt_list[0] is the first timestamp (hourly), and step k advances by dt_s seconds
@@ -219,7 +235,7 @@ def run_year(
 
     out = simulate_rc(
         p, dt_s, n_steps,
-        Tout_fn, Qsolar_fn, Qhuman_fn,
+        Tout_fn, Qsolar_fn, Qhuman_fn, Qwalls_fn,
         hvac_mode="thermostat_band",
         occupied_fn=occupied_fn,      # NEW
         setback_heat=None,            # 无人时完全关空调：None/None
@@ -231,6 +247,7 @@ def run_year(
     Tin = out["Tin"]
     Tout_used = out["Tout"]
     Qhvac = out["Qhvac"]
+    Qwalls = out["Qwalls"]
 
     switches = count_switches(Qhvac)
     print("switches:", switches)
@@ -244,6 +261,7 @@ def run_year(
 
     E_heat_Wh = integrate_energy_wh_trapz(W_heat, dt_s)
     E_cool_Wh = integrate_energy_wh_trapz(W_cool, dt_s)
+    E_walls_Wh = integrate_energy_wh_trapz(Qwalls, dt_s)
 
     # Q_heat_kWh = integrate_energy_wh_trapz(np.where(Qhvac > 0, Qhvac, 0.0), dt_s) / 1000.0
     # Q_cool_kWh = integrate_energy_wh_trapz(np.where(Qhvac < 0, -Qhvac, 0.0), dt_s) / 1000.0
@@ -256,6 +274,7 @@ def run_year(
         "Tin_max": float(Tin.max()),
         "Heating_kWh": float(E_heat_Wh / 1000.0),
         "Cooling_kWh": float(E_cool_Wh / 1000.0),
+        "Walls_kWh": float(E_walls_Wh / 1000.0),
         "switches": int(switches),
     }
 
@@ -284,6 +303,7 @@ def evaluate_design(
 
     # Hourly solar gain (W) - apply SHGC scaling
     Qsolar_hourly = compute_solar_power_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, window_dims, shade_dims) * float(shgc)
+    Qwalls_hourly = compute_solar_power_walls_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, window_dims, shade_dims)
 
     # Hourly internal gains (W)
     hours = np.array([dt.hour for dt in dt_list], dtype=int)
@@ -305,11 +325,13 @@ def evaluate_design(
     Tout_step   = interp_hourly_to_steps(Tout_hourly, dt_s)
     Qsolar_step = interp_hourly_to_steps(Qsolar_hourly, dt_s)
     Qhuman_step = interp_hourly_to_steps(Qhuman_hourly, dt_s)
+    Qwalls_step = interp_hourly_to_steps(Qwalls_hourly, dt_s)
     n_steps = len(Tout_step)
 
     def Tout_fn(k): return float(Tout_step[k])
     def Qsolar_fn(k): return float(Qsolar_step[k])
     def Qhuman_fn(k): return float(Qhuman_step[k])
+    def Qwalls_fn(k): return float(Qwalls_step[k])
 
     # Build occupancy function matching run_year
     t0 = dt_list[0]
@@ -325,6 +347,7 @@ def evaluate_design(
         Tout_fn,
         Qsolar_fn,
         Qhuman_fn,
+        Qwalls_fn,
         hvac_mode=hvac_mode,
         T0_in=23.0,
         T0_w=23.0,
@@ -461,4 +484,4 @@ if __name__ == "__main__":
     print(res)
 
     # 2) grid search (optional)
-    grid_search(df, lat, lon, dt_s=600.0)
+    # grid_search(df, lat, lon, dt_s=600.0)
