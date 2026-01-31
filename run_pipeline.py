@@ -5,7 +5,7 @@ from datetime import datetime
 
 import shadow_calculator as sc
 from shadow_calculator import calculate_shadow_area, calculate_solar_power
-from RC_simulator import RCParams, simulate_rc, integrate_energy_wh_trapz, hvac_electric_power
+from RC_simulator import RCParams, simulate_rc, integrate_energy_wh_trapz
 
 
 # -----------------------------
@@ -186,15 +186,7 @@ def run_year(
     print("switches:", switches)
 
     # Convert thermal HVAC power -> electric power (W)
-    W_elec = np.zeros_like(Qhvac, dtype=float)
-    for k in range(len(Qhvac)):
-        W_elec[k] = hvac_electric_power(
-            Qhvac[k],
-            Tin[k],
-            Tout_used[k],
-            eta=0.4,
-            C_K=5.0,
-        )
+    W_elec = out["Whvac"]
 
     # Split heating / cooling electricity
     W_heat = np.where(Qhvac > 0, W_elec, 0.0)
@@ -202,6 +194,10 @@ def run_year(
 
     E_heat_Wh = integrate_energy_wh_trapz(W_heat, dt_s)
     E_cool_Wh = integrate_energy_wh_trapz(W_cool, dt_s)
+
+    # Q_heat_kWh = integrate_energy_wh_trapz(np.where(Qhvac > 0, Qhvac, 0.0), dt_s) / 1000.0
+    # Q_cool_kWh = integrate_energy_wh_trapz(np.where(Qhvac < 0, -Qhvac, 0.0), dt_s) / 1000.0
+    # print(f"Thermal Heating: {Q_heat_kWh:.1f} kWh_th, Cooling: {Q_cool_kWh:.1f} kWh_th")
 
     return {
         "n_steps": int(n_steps),
@@ -277,8 +273,9 @@ def evaluate_design(
     )
 
     q = out["Qhvac"]
-    heat_W = np.clip(q, 0.0, None)
-    cool_W = np.clip(-q, 0.0, None)
+    W = out["Whvac"]
+    heat_W = np.where(q > 0, W, 0)
+    cool_W = np.where(q <= 0, W, 0)
 
     Heating_Wh = integrate_energy_wh_trapz(heat_W, dt_s)
     Cooling_Wh = integrate_energy_wh_trapz(cool_W, dt_s)
