@@ -54,7 +54,7 @@ def build_weather_arrays(df: pd.DataFrame):
     series = series.drop_duplicates(subset=["dt"]).sort_values("dt").reset_index(drop=True)
 
     return (
-        series["dt"].dt.to_pydatetime().tolist(),     # list[datetime]
+        np.array(series["dt"].dt.to_pydatetime()).tolist(),     # list[datetime]
         series["Tout"].to_numpy(dtype=float),
         series["DNI"].to_numpy(dtype=float),
         series["DHI"].to_numpy(dtype=float),
@@ -101,6 +101,55 @@ def interp_hourly_to_steps(hourly_arr: np.ndarray, dt_s: float) -> np.ndarray:
 def count_switches(Qhvac: np.ndarray) -> int:
     onoff = (Qhvac != 0.0)
     return int(np.sum(onoff[:-1] != onoff[1:]))
+
+
+def calculate_lighting_hours(
+    Qsolar_hourly: np.ndarray,
+    dt_list: list,
+    school_hours: tuple = (8, 18),
+    solar_power_threshold_W: float = 120.0,
+) -> dict:
+    """
+    Calculate artificial lighting requirement hours during school hours.
+    
+    Parameters:
+    -----------
+    Qsolar_hourly : np.ndarray
+        Hourly transmitted solar power through window (W)
+    dt_list : list[datetime]
+        List of datetime objects for each hourly sample
+    school_hours : tuple
+        (start_hour, end_hour) for occupancy, e.g., (8, 18)
+    solar_power_threshold_W : float
+        Solar power threshold (W). If Q_solar < threshold, artificial lighting needed.
+        Default 120 W corresponds to roughly 300-400 lux (sufficient daylight).
+    
+    Returns:
+    --------
+    dict with:
+      - "lighting_hours": Total hours needing artificial lighting during school hours
+      - "school_hours_total": Total school hours in year
+      - "lighting_ratio": Fraction of school hours needing artificial lighting
+    """
+    school_start, school_end = school_hours
+    lighting_hours = 0
+    school_hours_total = 0
+    
+    for k, dt in enumerate(dt_list):
+        hr = dt.hour
+        if school_start <= hr < school_end:
+            school_hours_total += 1
+            q_solar = float(Qsolar_hourly[k])
+            if q_solar < solar_power_threshold_W:
+                lighting_hours += 1
+    
+    lighting_ratio = lighting_hours / school_hours_total if school_hours_total > 0 else 0.0
+    
+    return {
+        "lighting_hours": int(lighting_hours),
+        "school_hours_total": int(school_hours_total),
+        "lighting_ratio": float(lighting_ratio),
+    }
 
 
 # -----------------------------
@@ -221,18 +270,19 @@ def evaluate_design(
     shade_dims: dict,
     rc_params: RCParams,
     dt_s: float = 3600.0,
+    shgc: float = 0.6,
     school_hours=(8, 18),
     hvac_mode="thermostat_band",
 ):
     """
     Returns heating/cooling thermal loads (kWh_th) + daylight proxy.
-    (If you want electric, reuse hvac_electric_power like run_year.)
+    Now matches run_year behavior with SHGC scaling and occupancy logic.
     """
     # Build hourly arrays from df
     dt_list, Tout_hourly, DNI_hourly, DHI_hourly = build_weather_arrays(df_weather)
 
-    # Hourly solar gain (W)
-    Qsolar_hourly = compute_solar_power_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, window_dims, shade_dims)
+    # Hourly solar gain (W) - apply SHGC scaling
+    Qsolar_hourly = compute_solar_power_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, window_dims, shade_dims) * float(shgc)
 
     # Hourly internal gains (W)
     hours = np.array([dt.hour for dt in dt_list], dtype=int)
@@ -260,6 +310,13 @@ def evaluate_design(
     def Qsolar_fn(k): return float(Qsolar_step[k])
     def Qhuman_fn(k): return float(Qhuman_step[k])
 
+    # Build occupancy function matching run_year
+    t0 = dt_list[0]
+    def occupied_fn(k: int) -> int:
+        dt_now = t0 + pd.Timedelta(seconds=float(k) * dt_s)
+        hr = dt_now.hour
+        return 1 if (school_hours[0] <= hr < school_hours[1]) else 0
+
     out = simulate_rc(
         rc_params,
         dt_s,
@@ -270,15 +327,33 @@ def evaluate_design(
         hvac_mode=hvac_mode,
         T0_in=23.0,
         T0_w=23.0,
+        occupied_fn=occupied_fn,      # Add occupancy control
+        setback_heat=None,            # Turn off HVAC when unoccupied
+        setback_cool=None,
+        hysteresis_C=0.5,
     )
 
     q = out["Qhvac"]
     W = out["Whvac"]
-    heat_W = np.where(q > 0, W, 0)
-    cool_W = np.where(q <= 0, W, 0)
+    # Split thermal heating/cooling
+    q_heat = np.where(q > 0, q, 0.0)
+    q_cool = np.where(q < 0, -q, 0.0)
+    
+    # Electric power (using HVAC efficiency model)
+    w_heat = np.where(q > 0, W, 0.0)
+    w_cool = np.where(q < 0, W, 0.0)
 
-    Heating_Wh = integrate_energy_wh_trapz(heat_W, dt_s)
-    Cooling_Wh = integrate_energy_wh_trapz(cool_W, dt_s)
+    # Integrate to get annual energy
+    Heating_Wh = integrate_energy_wh_trapz(w_heat, dt_s)
+    Cooling_Wh = integrate_energy_wh_trapz(w_cool, dt_s)
+
+    # Calculate lighting requirement hours based on Q_solar
+    lighting_metrics = calculate_lighting_hours(
+        Qsolar_hourly,
+        dt_list,
+        school_hours=school_hours,
+        solar_power_threshold_W=120.0,  # ~300-400 lux threshold
+    )
 
     return {
         "h1": shade_dims["h1"],
@@ -287,6 +362,8 @@ def evaluate_design(
         "Heating_kWh_th": float(Heating_Wh / 1000.0),
         "Cooling_kWh_th": float(Cooling_Wh / 1000.0),
         "Total_kWh_th": float((Heating_Wh + Cooling_Wh) / 1000.0),
+        "Lighting_hours": int(lighting_metrics["lighting_hours"]),
+        "Lighting_ratio": float(lighting_metrics["lighting_ratio"]),
         "Daylight_ratio": daylight_ratio,
         "Tin_min": float(out["Tin"].min()),
         "Tin_max": float(out["Tin"].max()),
@@ -296,11 +373,12 @@ def evaluate_design(
 def grid_search(df_weather, lat, lon, dt_s: float = 3600.0):
     window_dims = {"a": 2.0, "b": 2.0}
 
+    # Use consistent RC params with run_year
     rc_params = RCParams(
-        R_surf_out=0.002,
+        R_surf_out=0.003,
         R_surf_in=0.004,
         R_w=0.020,
-        R_glass=0.008,
+        R_glass=0.010,
         C_w=2.0e7,
         C_a=2.0e6,
         T_heat=20.0,
@@ -326,6 +404,7 @@ def grid_search(df_weather, lat, lon, dt_s: float = 3600.0):
                     shade_dims=shade_dims,
                     rc_params=rc_params,
                     dt_s=dt_s,
+                    shgc=0.6,
                     school_hours=(8, 18),
                     hvac_mode="thermostat_band",
                 )
@@ -333,11 +412,13 @@ def grid_search(df_weather, lat, lon, dt_s: float = 3600.0):
 
     res_df = pd.DataFrame(results)
 
-    candidates = res_df[res_df["Daylight_ratio"] >= 0.75].copy()
+    # Filter by lighting requirement: prefer designs with lower lighting_ratio (less artificial lighting needed)
+    # Threshold: lighting_ratio <= 0.4 means <= 40% of school hours need artificial lighting
+    candidates = res_df[res_df["Lighting_ratio"] <= 0.4].copy()
     best = candidates.sort_values("Total_kWh_th").head(10)
 
-    print("Top 10 (Daylight>=0.75) by Total_kWh_th:")
-    print(best[["h1","h2","h","Heating_kWh_th","Cooling_kWh_th","Total_kWh_th","Daylight_ratio"]])
+    print("Top 10 (Lighting_ratio<=0.4) by Total_kWh_th:")
+    print(best[["h1","h2","h","Heating_kWh_th","Cooling_kWh_th","Total_kWh_th","Lighting_hours","Lighting_ratio"]])
 
     res_df.to_csv("design_scan_results.csv", index=False)
     best.to_csv("design_top10.csv", index=False)
@@ -364,4 +445,4 @@ if __name__ == "__main__":
     print(res)
 
     # 2) grid search (optional)
-    # grid_search(df, lat, lon, dt_s=600.0)
+    grid_search(df, lat, lon, dt_s=600.0)
