@@ -33,7 +33,7 @@ def rc_power(q_0, T_in, T_target, T_out, C=12, eta=0.32):
     if delta_T > 0 and q_0 < 0:
         return (delta_T + C) / (eta * T_in) * (-q_0)
     elif delta_T < 0 and q_0 > 0:
-        return (-delta_T + C) / (eta * T_in - delta_T + C) * (q_0)
+        return (-delta_T + C) / (eta * T_in - delta_T) * (q_0)
     else:
         return C * abs(q_0) / (eta * T_in)
 
