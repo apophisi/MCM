@@ -61,7 +61,7 @@ def build_weather_arrays(df: pd.DataFrame):
 # -----------------------------
 # 2) Solar gain series (hourly)
 # -----------------------------
-def compute_solar_power_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims, s_dims):
+def compute_solar_power_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims, s_dims, azimuth=0.0):
     """
     Compute hourly transmitted solar power (W).
     """
@@ -70,11 +70,11 @@ def compute_solar_power_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims, s_di
 
     for k, dt in enumerate(dt_list):
         power[k] = sc.calculate_solar_power(
-            dt, lon, std_lon, lat, w_dims, s_dims, float(dni_arr[k]), float(dhi_arr[k])
+            dt, lon, std_lon, lat, w_dims, s_dims, float(dni_arr[k]), float(dhi_arr[k]), azimuth=azimuth
         )
     return power
 
-def compute_solar_power_walls_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims, s_dims):
+def compute_solar_power_walls_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims, s_dims, azimuth=0.0):
     """
     Compute hourly solar power on walls (W).
     """
@@ -83,7 +83,7 @@ def compute_solar_power_walls_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims
 
     for k, dt in enumerate(dt_list):
         power[k] = sc.calculate_solar_power_walls(
-            dt, lon, std_lon, lat, w_dims, s_dims, float(dni_arr[k]), float(dhi_arr[k])
+            dt, lon, std_lon, lat, w_dims, s_dims, float(dni_arr[k]), float(dhi_arr[k]), azimuth=azimuth
         )
     return power
 
@@ -152,6 +152,7 @@ def run_year(
     dt_s: float = 3600.0,
     shgc: float = 0.6,
     school_hours=(8, 18),
+    azimuth: float = 0.0,
 ):
     """
     Returns annual stats: energy, Tin range, switches, etc.
@@ -160,8 +161,8 @@ def run_year(
     dt_list, Tout_hourly, DNI_hourly, DHI_hourly = build_weather_arrays(df)
 
     # Solar power (W)
-    Qsolar_hourly = compute_solar_power_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, w_dims, s_dims) * float(shgc)
-    Qwalls_hourly = compute_solar_power_walls_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, None, None)
+    Qsolar_hourly = compute_solar_power_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, w_dims, s_dims, azimuth=azimuth) * float(shgc)
+    Qwalls_hourly = compute_solar_power_walls_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, None, None, azimuth=azimuth)
 
     # Internal gains (W)
     hours = np.array([dt.hour for dt in dt_list], dtype=int)
@@ -260,6 +261,7 @@ def evaluate_design(
     shgc: float = 0.6,
     school_hours=(8, 18),
     hvac_mode="thermostat_band",
+    azimuth: float = 0.0,
 ):
     """
     Evaluate design: calculate energy loads and lighting ratio.
@@ -268,8 +270,8 @@ def evaluate_design(
     dt_list, Tout_hourly, DNI_hourly, DHI_hourly = build_weather_arrays(df_weather)
 
     # Hourly solar gain (W) - apply SHGC scaling
-    Qsolar_hourly = compute_solar_power_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, window_dims, shade_dims) * float(shgc)
-    Qwalls_hourly = compute_solar_power_walls_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, window_dims, shade_dims)
+    Qsolar_hourly = compute_solar_power_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, window_dims, shade_dims, azimuth=azimuth) * float(shgc)
+    Qwalls_hourly = compute_solar_power_walls_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, window_dims, shade_dims, azimuth=azimuth)
 
     # Hourly internal gains (W)
     hours = np.array([dt.hour for dt in dt_list], dtype=int)
@@ -282,7 +284,7 @@ def evaluate_design(
     for dt in dt_list:
         hr = dt.hour
         if school_hours[0] <= hr < school_hours[1]:
-            shadow_A = calculate_shadow_area(dt, lon, std_lon, lat, window_dims, shade_dims)
+            shadow_A = calculate_shadow_area(dt, lon, std_lon, lat, window_dims, shade_dims, azimuth=azimuth)
             shadow_A = float(np.clip(shadow_A, 0.0, A_window))
             lit_ratio_list.append((A_window - shadow_A) / A_window)
     daylight_ratio = float(np.mean(lit_ratio_list)) if lit_ratio_list else 1.0
@@ -346,6 +348,9 @@ def evaluate_design(
     )
 
     return {
+        "a": window_dims["a"],
+        "b": window_dims["b"],
+        "azimuth": azimuth,
         "h1": shade_dims["h1"],
         "h2": shade_dims["h2"],
         "h": shade_dims["h"],
@@ -361,7 +366,8 @@ def evaluate_design(
 
 
 def grid_search(df_weather, lat, lon, dt_s: float = 3600.0):
-    window_dims = {"a": 2.5, "b": 1.6}
+    # Expanded grid search variables
+    # window_dims = {"a": 2.5, "b": 1.6} # Replaced by loops below
 
     # Use consistent RC params with run_year
     rc_params = RCParams(
@@ -379,41 +385,49 @@ def grid_search(df_weather, lat, lon, dt_s: float = 3600.0):
 
     results = []
 
-    h1_list = np.linspace(0.6, 1.0, 9)    # step ≈ 0.05 m
-    h2_list = np.linspace(0.2, 0.6, 9)
-    h_list  = np.linspace(0.6, 1.2, 7)
+    # Window & Orientation variables
+    a_list = [2.0, 2.5, 3.0]
+    b_list = [1.6, 2.0]
+    azimuth_list = [0, 30, -30] # Close to South
 
-    total = len(h1_list) * len(h2_list) * len(h_list)
+    # Shading variables
+    h1_list = np.linspace(0.6, 1.0, 5)    # Reduced steps for feasibility
+    h2_list = np.linspace(0.2, 0.6, 5)
+    h_list  = np.linspace(0.6, 1.2, 5)
+
+    total = len(a_list) * len(b_list) * len(azimuth_list) * len(h1_list) * len(h2_list) * len(h_list)
     idx = 0
     t0 = time.time()
 
-    for h1 in h1_list:
-        for h2 in h2_list:
-            for h in h_list:
-                idx += 1
-                shade_dims = {"h1": float(h1), "h2": float(h2), "h": float(h)}
+    for a in a_list:
+        for b in b_list:
+             window_dims = {"a": float(a), "b": float(b)}
+             for az in azimuth_list:
+                for h1 in h1_list:
+                    for h2 in h2_list:
+                        for h in h_list:
+                            idx += 1
+                            shade_dims = {"h1": float(h1), "h2": float(h2), "h": float(h)}
 
-                print(f"[{idx}/{total}] start design h1={h1:.2f}, h2={h2:.2f}, h={h:.2f}", flush=True)
-                metrics = evaluate_design(
-                    df_weather=df_weather,
-                    lat=lat, lon=lon,
-                    window_dims=window_dims,
-                    shade_dims=shade_dims,
-                    rc_params=rc_params,
-                    dt_s=dt_s,
-                    shgc=0.6,
-                    school_hours=(8, 18),
-                    hvac_mode="thermostat_band",
-                )
+                            if idx % 100 == 0:
+                                print(f"[{idx}/{total}] design a={a}, b={b}, az={az}, h1={h1:.2f}...", flush=True)
+                            
+                            metrics = evaluate_design(
+                                df_weather=df_weather,
+                                lat=lat, lon=lon,
+                                window_dims=window_dims,
+                                shade_dims=shade_dims,
+                                rc_params=rc_params,
+                                dt_s=dt_s,
+                                shgc=0.6,
+                                school_hours=(8, 18),
+                                hvac_mode="thermostat_band",
+                                azimuth=float(az)
+                            )
 
-                print(
-                    f"[{idx}/{total}] done  Total_kWh={metrics['Total_kWh_th']:.2f}  "
-                    f"Heat={metrics['Heating_kWh_th']:.2f}  Cool={metrics['Cooling_kWh_th']:.2f}  "
-                    f"Light_ratio={metrics['Lighting_ratio']:.3f}",
-                    flush=True
-                )
-
-                results.append(metrics)
+                            results.append(metrics)
+    
+    print(f"Total time: {time.time()-t0:.2f} s")
 
     res_df = pd.DataFrame(results)
 

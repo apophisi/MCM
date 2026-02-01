@@ -6,7 +6,7 @@ import solar_vector
 import pandas as pd
 from datetime import datetime
 
-def calculate_shadow_area(dt, longitude, std_meridian, latitude_deg, window_dims, shade_dims):
+def calculate_shadow_area(dt, longitude, std_meridian, latitude_deg, window_dims, shade_dims, azimuth=0.0):
     """
     Calculates the shadow area on a window from overhang and side fins.
     
@@ -17,6 +17,7 @@ def calculate_shadow_area(dt, longitude, std_meridian, latitude_deg, window_dims
     latitude_deg : Observer latitude (deg)
     window_dims  : dict {'a': width, 'b': height}
     shade_dims   : dict {'h1': top_protrusion, 'h2': side_protrusion, 'h': side_drop_height}
+    azimuth      : Window azimuth (deg), 0=South, 90=West, -90=East
     
     Returns:
     float : Shadow area in square units
@@ -28,8 +29,14 @@ def calculate_shadow_area(dt, longitude, std_meridian, latitude_deg, window_dims
     vec = solar_vector.get_solar_unit_vector(latitude_rad, delta, omega)
     nx, ny, nz = vec[0], vec[1], vec[2]
     
-    Sx = nx
-    Sy = ny
+    # Rotate solar vector to window local frame
+    # Global X=South, Y=East. Azimuth gamma from South to West.
+    # N (Window Normal) = (cos(g), -sin(g), 0)
+    # U (Window Horizon) = (sin(g), cos(g), 0) - Points "Left" if looking out (East for South window)
+    
+    gamma = np.radians(azimuth)
+    Sx = nx * np.cos(gamma) - ny * np.sin(gamma)
+    Sy = nx * np.sin(gamma) + ny * np.cos(gamma)
     Sz = nz
     
     a = window_dims['a']
@@ -176,20 +183,27 @@ def calculate_view_factor_sky(window_dims, shade_dims):
     
     return f_sky
 
-def calculate_solar_power_walls(dt, longitude, std_meridian, latitude_deg, window_dims, shade_dims, I_direct_normal, I_diffuse_horizontal):
+def calculate_solar_power_walls(dt, longitude, std_meridian, latitude_deg, window_dims, shade_dims, I_direct_normal, I_diffuse_horizontal, azimuth=0.0):
     walls_total_area = 20
     alpha = 0.4
     
     delta, omega = solar_vector.calculate_solar_parameters(dt, longitude, std_meridian)
     latitude_rad = np.radians(latitude_deg)
     vec = solar_vector.get_solar_unit_vector(latitude_rad, delta, omega)
-    cos_theta = vec[0] # nx component
+    
+    # Rotate (global X=South, Y=East)
+    nx, ny = vec[0], vec[1]
+    gamma = np.radians(azimuth)
+    
+    # Normal component in local frame
+    cos_theta = nx * np.cos(gamma) - ny * np.sin(gamma)
+    
     if cos_theta < 0: cos_theta = 0 
     P_direct = I_direct_normal * cos_theta * walls_total_area * alpha
     P_diffuse = I_diffuse_horizontal * walls_total_area * alpha
     return P_direct + P_diffuse
 
-def calculate_solar_power(dt, longitude, std_meridian, latitude_deg, window_dims, shade_dims, I_direct_normal, I_diffuse_horizontal):
+def calculate_solar_power(dt, longitude, std_meridian, latitude_deg, window_dims, shade_dims, I_direct_normal, I_diffuse_horizontal, azimuth=0.0):
     """
     Calculates total solar power transmitted through the window.
     
@@ -197,6 +211,7 @@ def calculate_solar_power(dt, longitude, std_meridian, latitude_deg, window_dims
     ... same as above ...
     I_direct_normal    : Direct Normal Irradiance (DNI) W/m^2
     I_diffuse_horizontal : Diffuse Horizontal Irradiance (DHI) W/m^2
+    azimuth            : Window azimuth (deg)
     
     Returns:
     total_power (W)
@@ -204,7 +219,7 @@ def calculate_solar_power(dt, longitude, std_meridian, latitude_deg, window_dims
     
     # 1. Direct Solar Power
     # Calculate shadow area
-    shadow_area = calculate_shadow_area(dt, longitude, std_meridian, latitude_deg, window_dims, shade_dims)
+    shadow_area = calculate_shadow_area(dt, longitude, std_meridian, latitude_deg, window_dims, shade_dims, azimuth=azimuth)
     
     window_total_area = window_dims['a'] * window_dims['b']
     lit_area = window_total_area - shadow_area
@@ -214,13 +229,11 @@ def calculate_solar_power(dt, longitude, std_meridian, latitude_deg, window_dims
     delta, omega = solar_vector.calculate_solar_parameters(dt, longitude, std_meridian)
     latitude_rad = np.radians(latitude_deg)
     vec = solar_vector.get_solar_unit_vector(latitude_rad, delta, omega)
-    # Sun vector (x=S, y=E, z=Up)
-    # Window normal is South (x=1, y=0, z=0) as per user coord definition (Window is yz plane, x is south)
-    # Wait, user said "x direction is South". Window is in yz plane. So window normal points South (x axis).
-    # Incidence angle cos_theta = dot(Sun_vec, Window_normal)
-    # Window normal N = (1, 0, 0)
     
-    cos_theta = vec[0] # nx component
+    nx, ny = vec[0], vec[1]
+    gamma = np.radians(azimuth)
+    cos_theta = nx * np.cos(gamma) - ny * np.sin(gamma)
+    
     if cos_theta < 0: cos_theta = 0 # Sun is behind wall
     
     # Verify: If Sun is South (noon), vec[0] is max positive. Correct.
