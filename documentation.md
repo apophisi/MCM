@@ -84,3 +84,49 @@
         5.  调用 `simulate_rc` 进行热模拟。
         6.  统计制冷、采暖电耗及开关次数。
     *   **输出**：包含 Heating (kWh), Cooling (kWh) 等关键指标的字典。
+  
+### 2.5 `objective/multi_objective_analysis.py` - 多目标优化与经济性分析模块
+该模块对批量仿真结果（CSV格式）进行后处理，旨在同时最小化三个可能相互冲突的目标。
+
+**优化目标 (Objectives)**：
+1.  **总能耗 (Total Energy, kWh)**：
+    *   定义：全年 `Heating_kWh_th` + `Cooling_kWh_th` 之和。
+    *   意义：反映建筑运行阶段的碳排放和能源开销。
+2.  **人工照明比率 (Lighting Ratio)**：
+    *   定义：需要开启人工照明的小时数 / 总学校使用小时数。
+    *   意义：作为室内光环境舒适度的代理指标。比率越低，说明天然采光越充足，视觉舒适度潜在越好（假设无眩光）。
+3.  **等效年成本 (EAC - Equivalent Annual Cost, Yuan)**：
+    *   定义：将遮阳装置的全生命周期成本分摊到每一年的成本。
+    *   公式：$EAC = \frac{CAPEX \cdot r \cdot (1+r)^n}{(1+r)^n - 1} + OPEX$
+        *   **CAPEX (初期投资)**：材料基价 $\times$ 总表面积 $\times$ 结构难度系数 + 固定安装费。其中结构难度系数随悬挑长度 ($h$) 非线性增长（指数 1.8），模拟长悬挑带来的结构加固成本。
+        *   **OPEX (运营维护)**：年度清洗维护费用。
+        *   **材料库**：内置 Aluminum, Steel+Glass, Wood, Concrete 四种材料的经济与物理属性（寿命 $n$、维护费、结构敏感度）。
+
+**主要分析方法**：
+*   **`calculate_shading_annual_cost(...)`**: 用于计算上述 EAC 指标的核心函数。
+*   **`find_pareto_frontier(x, y, z)`**:
+    *   筛选算法：遍历所有设计点，找出那些“没有任何其他点在所有目标上都比它更好”的解（非支配解）。
+    *   支持 2D (能耗 vs 照明) 和 3D (能耗 vs 照明 vs 成本) 两种模式。
+*   **加权优化 (Weighted Optimization)**：
+    *   将三个目标进行 Min-Max 标准化 ($[0, 1]$)。
+    *   采用固定权重计算综合得分：**50% 能耗 + 25% 照明 + 25% 成本**。
+    *   找出综合得分最低的单一最优设计。
+*   **可视化**：
+    *   生成 Pareto 前沿散点图，直观展示各目标之间的权衡关系（Trade-offs）。
+
+
+## 3. 数据文件
+
+```
+ls ..\resources\
+
+
+    目录: D:\programs\mcm\resources
+
+
+Mode                 LastWriteTime         Length Name
+----                 -------------         ------ ----
+-a----         2026/1/30     16:47         416648 POWER_Point_Hourly_20250101_20260101_025d78N_080d19W_LST.csv
+-a----         2026/1/30     16:49         410793 POWER_Point_Hourly_20250101_20260101_060d17N_024d94E_LST.csv
+```
+分别是迈阿密和赫尔辛基的气象数据。
