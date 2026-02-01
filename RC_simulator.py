@@ -45,28 +45,18 @@ def simulate_rc(
     Tout_fn: Callable[[int], float],
     Qsolar_fn: Callable[[int], float],
     Qhuman_fn: Callable[[int], float],
-    Qwalls_fn: Callable[[int], float],  # NEW
+    Qwalls_fn: Callable[[int], float],
     hvac_mode: str = "thermostat_band",
     T0_in: float = 23.0,
     T0_w: float = 23.0,
-    occupied_fn: Callable[[int], int] | None = None,   # NEW
-    setback_heat: float | None = None,                 # NEW (e.g. 12.0)
-    setback_cool: float | None = None,                 # NEW (e.g. 30.0)
-    hysteresis_C: float = 0.5,                          # NEW (so you can tune)
+    occupied_fn: Callable[[int], int] | None = None,
+    setback_heat: float | None = None,
+    setback_cool: float | None = None,
+    hysteresis_C: float = 0.5,
 ) -> Dict[str, np.ndarray]:
     """
-    hvac_mode:
-      - "thermostat_band": thermostat with hysteresis to avoid short cycling
-      - "off": HVAC=0 (free float)
-
-    hysteresis_C:
-      A half-band around setpoints.
-      Example for cooling (T_cool=26, H=0.5):
-        OFF -> COOL when Tin_free > 26.5
-        COOL -> OFF when Tin_free < 25.5
-      Heating (T_heat=20, H=0.5):
-        OFF -> HEAT when Tin_free < 19.5
-        HEAT -> OFF when Tin_free > 20.5
+    Simulate RC model dynamics.
+    hvac_mode: "thermostat_band" or "off"
     """
     R_out_1 = params.R_surf_out
     R_out_2 = 0.5 * params.R_w
@@ -85,10 +75,7 @@ def simulate_rc(
     Tin[0] = T0_in
     Tw[0] = T0_w
 
-    # hysteresis state:
-    #   -1 = cooling ON
-    #    0 = HVAC OFF
-    #   +1 = heating ON
+    # Hvac state: -1=cooling, 0=off, 1=heating
     hvac_state = 0
     H = float(hysteresis_C)
 
@@ -96,18 +83,18 @@ def simulate_rc(
         tout = float(Tout_fn(k))
         qsol = float(Qsolar_fn(k))
         qhum = float(Qhuman_fn(k))
-        qwalls = float(Qwalls_fn(k))  # NEW
+        qwalls = float(Qwalls_fn(k))
 
         Tout[k] = tout
         Qsolar[k] = qsol
         Qhuman[k] = qhum
-        Qwalls[k] = qwalls  # NEW
+        Qwalls[k] = qwalls
 
         # Wall node derivative (Euler)
         dTw_dt = ((tout - Tw[k] - qwalls * R_out_2) / (R_out_1 + R_out_2) + qwalls + (Tin[k] - Tw[k]) / R_in) / params.C_w
         Tw_next = Tw[k] + dt_s * dTw_dt
 
-        # Passive power into indoor air node (WITHOUT HVAC)
+        # Passive power into indoor air node
         passive_W = (Tw[k] - Tin[k]) / R_in + (tout - Tin[k]) / params.R_glass + qsol + qhum
 
         if hvac_mode == "off":
@@ -116,29 +103,29 @@ def simulate_rc(
             Tin_next = Tin[k] + dt_s * (passive_W / params.C_a)
 
         elif hvac_mode == "thermostat_band":
-            # Free-float next temperature if HVAC were OFF this step
+            # Free-float next temperature if HVAC were OFF
             Tin_free = Tin[k] + dt_s * (passive_W / params.C_a)
 
-            # -------- Occupancy gating (NEW) --------
+            # Check occupancy
             occ = 1
             if occupied_fn is not None:
                 occ = int(occupied_fn(k))
 
-            # If unoccupied: HVAC is OFF (or optional setback)
+            # Unoccupied
             if occ == 0:
-                # Optional setback protection band
+                # Setback protection
                 if (setback_heat is None) and (setback_cool is None):
-                    # fully OFF
+                    # Fully OFF
                     hvac_state = 0
                     q_hvac = 0.0
                     w_hvac = 0.0
                     Tin_next = Tin_free
                 else:
-                    # Use setback band, defaulting to very wide if one side not provided
+                    # Setback band logic
                     T_low  = float(setback_heat) if setback_heat is not None else -1e9
                     T_high = float(setback_cool) if setback_cool is not None else +1e9
 
-                    # Update state based on setback thresholds (still with hysteresis)
+                    # Update state with hysteresis
                     if hvac_state == 0:
                         if Tin_free > T_high + H:
                             hvac_state = -1
@@ -149,7 +136,6 @@ def simulate_rc(
                     elif hvac_state == +1 and Tin_free > T_low + H:
                         hvac_state = 0
 
-                    # Apply according to state (target setback boundary)
                     if hvac_state == 0:
                         q_hvac = 0.0
                         w_hvac = 0.0
@@ -166,8 +152,8 @@ def simulate_rc(
                         Tin_next = T_target
 
             else:
-                # -------- Occupied: normal comfort control (NEW) --------
-                # Update state with hysteresis using COMFORT thresholds
+                # Occupied: normal comfort control
+                # Update state with hysteresis
                 if hvac_state == 0:
                     if Tin_free > params.T_cool + H:
                         hvac_state = -1
@@ -178,7 +164,7 @@ def simulate_rc(
                 elif hvac_state == +1 and Tin_free > params.T_heat + H:
                     hvac_state = 0
 
-                # Apply control according to state (comfort targets)
+                # Apply control
                 if hvac_state == 0:
                     q_hvac = 0.0
                     w_hvac = 0.0
@@ -194,7 +180,7 @@ def simulate_rc(
                     w_hvac = rc_power(q_hvac, Tin[k], T_target, tout)
                     Tin_next = T_target
 
-            # Optional power limits (keep your original caps behavior)
+            # Power limits
             if q_hvac < 0 and params.hvac_max_cool_W is not None:
                 q_hvac = max(q_hvac, -params.hvac_max_cool_W)
                 w_hvac = rc_power(q_hvac, Tin[k], T_target, tout)
@@ -235,7 +221,6 @@ def simulate_rc(
 
 def integrate_energy_wh_trapz(power_W: np.ndarray, dt_s: float) -> float:
     """Trapezoidal integration of power (W) over time -> Wh."""
-    # energy_J = ∫ P dt
     energy_J = np.trapezoid(power_W, dx=dt_s)
     return float(energy_J / 3600.0)
 

@@ -22,17 +22,13 @@ def read_power_csv(csv_path: str) -> pd.DataFrame:
             start = i
             break
     if start is None:
-        raise RuntimeError("CSV里没找到 YEAR 表头行")
+        raise RuntimeError("CSV YEAR header not found")
     return pd.read_csv(csv_path, skiprows=start)
 
 
 def build_weather_arrays(df: pd.DataFrame):
     """
-    Return:
-      dt_list (list[datetime]),
-      Tout_hourly (np.ndarray),
-      DNI_hourly (np.ndarray),
-      DHI_hourly (np.ndarray)
+    Return lists of weather data.
     """
     dts = [
         datetime(int(r["YEAR"]), int(r["MO"]), int(r["DY"]), int(r["HR"]), 0, 0)
@@ -44,7 +40,7 @@ def build_weather_arrays(df: pd.DataFrame):
     dni = df.get("ALLSKY_SFC_SW_DNI", 0.0).astype(float).to_numpy()
     dhi = df.get("ALLSKY_SFC_SW_DIFF", 0.0).astype(float).to_numpy()
 
-    # Handle missing values like -999
+    # Handle missing values
     valid = np.isfinite(tout) & (tout > -900)
     tout = tout[valid]
     dni = np.maximum(dni[valid], 0.0)
@@ -67,8 +63,7 @@ def build_weather_arrays(df: pd.DataFrame):
 # -----------------------------
 def compute_solar_power_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims, s_dims):
     """
-    Compute hourly transmitted solar power (W) through window for each dt.
-    Note: POWER files are LST. We set std_lon = lon to avoid double correction.
+    Compute hourly transmitted solar power (W).
     """
     std_lon = lon
     power = np.zeros(len(dt_list), dtype=float)
@@ -81,8 +76,7 @@ def compute_solar_power_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims, s_di
 
 def compute_solar_power_walls_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims, s_dims):
     """
-    Compute hourly transmitted solar power (W) through window for each dt.
-    Note: POWER files are LST. We set std_lon = lon to avoid double correction.
+    Compute hourly solar power on walls (W).
     """
     std_lon = lon
     power = np.zeros(len(dt_list), dtype=float)
@@ -98,9 +92,7 @@ def compute_solar_power_walls_series(dt_list, dni_arr, dhi_arr, lat, lon, w_dims
 # -----------------------------
 def interp_hourly_to_steps(hourly_arr: np.ndarray, dt_s: float) -> np.ndarray:
     """
-    hourly_arr: length N_hours, sampled at 1-hour intervals
-    dt_s: simulation time step seconds (e.g., 3600 or 600)
-    return: length n_steps = N_hours*3600/dt_s
+    Interpolate hourly data to simulation steps.
     """
     hourly_arr = np.asarray(hourly_arr, dtype=float)
     N_hours = len(hourly_arr)
@@ -124,26 +116,8 @@ def calculate_lighting_hours(
     solar_power_threshold_W: float = 120.0,
 ) -> dict:
     """
-    Calculate artificial lighting requirement hours during school hours.
-    
-    Parameters:
-    -----------
-    Qsolar_hourly : np.ndarray
-        Hourly transmitted solar power through window (W)
-    dt_list : list[datetime]
-        List of datetime objects for each hourly sample
-    school_hours : tuple
-        (start_hour, end_hour) for occupancy, e.g., (8, 18)
-    solar_power_threshold_W : float
-        Solar power threshold (W). If Q_solar < threshold, artificial lighting needed.
-        Default 120 W corresponds to roughly 300-400 lux (sufficient daylight).
-    
-    Returns:
-    --------
-    dict with:
-      - "lighting_hours": Total hours needing artificial lighting during school hours
-      - "school_hours_total": Total school hours in year
-      - "lighting_ratio": Fraction of school hours needing artificial lighting
+    Calculate artificial lighting requirement hours.
+    Returns dict with lighting hours, total school hours, and ratio.
     """
     school_start, school_end = school_hours
     lighting_hours = 0
@@ -167,7 +141,7 @@ def calculate_lighting_hours(
 
 
 # -----------------------------
-# 4) One-year simulation for ONE design
+# 4) One-year simulation
 # -----------------------------
 def run_year(
     csv_path: str,
@@ -175,26 +149,25 @@ def run_year(
     lon: float,
     w_dims: dict,
     s_dims: dict,
-    dt_s: float = 3600.0,      # set 600.0 for 10 min
+    dt_s: float = 3600.0,
     shgc: float = 0.6,
     school_hours=(8, 18),
 ):
     """
-    Returns annual electric energy (kWh) for heating/cooling (using hvac_electric_power),
-    plus Tin range, switches count, etc.
+    Returns annual stats: energy, Tin range, switches, etc.
     """
     df = read_power_csv(csv_path)
     dt_list, Tout_hourly, DNI_hourly, DHI_hourly = build_weather_arrays(df)
 
-    # solar transmitted power (W); optional SHGC scale
+    # Solar power (W)
     Qsolar_hourly = compute_solar_power_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, w_dims, s_dims) * float(shgc)
     Qwalls_hourly = compute_solar_power_walls_series(dt_list, DNI_hourly, DHI_hourly, lat, lon, None, None)
 
-    # internal gains (W) hourly
+    # Internal gains (W)
     hours = np.array([dt.hour for dt in dt_list], dtype=int)
     Qhuman_hourly = np.where((hours >= school_hours[0]) & (hours < school_hours[1]), 800.0, 0.0).astype(float)
 
-    # --- RC params (you will tune these later) ---
+    # --- RC params ---
     p = RCParams(
         R_surf_out=0.003,
         R_surf_in=0.004,
@@ -206,7 +179,7 @@ def run_year(
         T_cool=26.0,
     )
 
-    # --- interpolate hourly -> step arrays ---
+    # --- interpolate ---
     Tout_step   = interp_hourly_to_steps(Tout_hourly, dt_s)
     Qsolar_step = interp_hourly_to_steps(Qsolar_hourly, dt_s)
     Qhuman_step = interp_hourly_to_steps(Qhuman_hourly, dt_s)
@@ -220,16 +193,12 @@ def run_year(
     def Qhuman_fn(k): return float(Qhuman_step[k])
     def Qwalls_fn(k): return float(Qwalls_step[k])
 
-    # Build an "occupied" function on step grid
-    # Assume dt_list[0] is the first timestamp (hourly), and step k advances by dt_s seconds
+    # Occupancy function
     t0 = dt_list[0]
 
     def occupied_fn(k: int) -> int:
         dt_now = t0 + pd.Timedelta(seconds=float(k) * dt_s)
         hr = dt_now.hour
-        # Weekday only? (Mon=0..Sun=6). If you want weekdays only, uncomment:
-        # if dt_now.weekday() >= 5:
-        #     return 0
         return 1 if (school_hours[0] <= hr < school_hours[1]) else 0
 
 
@@ -237,10 +206,10 @@ def run_year(
         p, dt_s, n_steps,
         Tout_fn, Qsolar_fn, Qhuman_fn, Qwalls_fn,
         hvac_mode="thermostat_band",
-        occupied_fn=occupied_fn,      # NEW
-        setback_heat=None,            # 无人时完全关空调：None/None
+        occupied_fn=occupied_fn,
+        setback_heat=None,
         setback_cool=None,
-        hysteresis_C=0.5,             #可以调 0.5~1.0
+        hysteresis_C=0.5,
     )
 
 
@@ -252,20 +221,16 @@ def run_year(
     switches = count_switches(Qhvac)
     print("switches:", switches)
 
-    # Convert thermal HVAC power -> electric power (W)
+    # Convert thermal to electric
     W_elec = out["Whvac"]
 
-    # Split heating / cooling electricity
+    # Split heating / cooling
     W_heat = np.where(Qhvac > 0, W_elec, 0.0)
     W_cool = np.where(Qhvac < 0, W_elec, 0.0)
 
     E_heat_Wh = integrate_energy_wh_trapz(W_heat, dt_s)
     E_cool_Wh = integrate_energy_wh_trapz(W_cool, dt_s)
     E_walls_Wh = integrate_energy_wh_trapz(Qwalls, dt_s)
-
-    # Q_heat_kWh = integrate_energy_wh_trapz(np.where(Qhvac > 0, Qhvac, 0.0), dt_s) / 1000.0
-    # Q_cool_kWh = integrate_energy_wh_trapz(np.where(Qhvac < 0, -Qhvac, 0.0), dt_s) / 1000.0
-    # print(f"Thermal Heating: {Q_heat_kWh:.1f} kWh_th, Cooling: {Q_cool_kWh:.1f} kWh_th")
 
     return {
         "n_steps": int(n_steps),
@@ -280,7 +245,7 @@ def run_year(
 
 
 # -----------------------------
-# 5) Evaluate design for grid search (adds daylight proxy)
+# 5) Evaluate design
 # -----------------------------
 def evaluate_design(
     df_weather: pd.DataFrame,
@@ -295,8 +260,7 @@ def evaluate_design(
     hvac_mode="thermostat_band",
 ):
     """
-    Returns heating/cooling thermal loads (kWh_th) + daylight proxy.
-    Now matches run_year behavior with SHGC scaling and occupancy logic.
+    Evaluate design: calculate energy loads and lighting ratio.
     """
     # Build hourly arrays from df
     dt_list, Tout_hourly, DNI_hourly, DHI_hourly = build_weather_arrays(df_weather)
