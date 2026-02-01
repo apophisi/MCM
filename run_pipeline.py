@@ -169,14 +169,16 @@ def run_year(
 
     # --- RC params ---
     p = RCParams(
-        R_surf_out=0.003,
-        R_surf_in=0.004,
-        R_w=0.020,
-        R_glass=0.010,
+        R_surf_out=0.0007,
+        R_surf_in=0.0022,
+        R_w=0.042,
+        R_glass=0.089,
         C_w=2.0e7,
-        C_a=2.0e6,
+        C_a=2.0e5,
         T_heat=20.0,
         T_cool=26.0,
+        hvac_max_cool_W=None,
+        hvac_max_heat_W=None,
     )
 
     # --- interpolate ---
@@ -439,9 +441,8 @@ if __name__ == "__main__":
 
     lat = 25.78
     lon = -80.19
-
-    w_dims = {"a": 2.0, "b": 2.0}
-    s_dims = {"h1": 0.5, "h2": 0.5, "h": 1.0}
+    w_dims = {"a": 2.5, "b": 1.6}
+    s_dims = {"h1": 0.1, "h2": 0.2, "h": 0.5}
 
     # 1) one-run sanity check
     res = run_year(csv_path, lat, lon, w_dims, s_dims, dt_s=600.0, shgc=0.6)
